@@ -22,6 +22,9 @@ import (
 
 const MaxFrame = 4 << 20
 
+// ErrFrameTooLarge is returned before any frame bytes or sequence numbers are consumed.
+var ErrFrameTooLarge = errors.New("frame too big")
+
 var be = binary.BigEndian
 
 type Message map[string]any
@@ -60,12 +63,24 @@ func (d *direction) crypt(data, seq []byte) {
 	}
 }
 func write(c net.Conn, d *direction, m Message) error {
-	data, err := json.Marshal(m)
+	var data []byte
+	var err error
+	if m.Text("t") == "clip" {
+		// Clipboard text is sent over a framed stream, never embedded in HTML.
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err = enc.Encode(m); err == nil {
+			data = bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+		}
+	} else {
+		data, err = json.Marshal(m)
+	}
 	if err != nil {
 		return err
 	}
 	if len(data) > MaxFrame {
-		return errors.New("frame too big")
+		return ErrFrameTooLarge
 	}
 	out := make([]byte, 4, 8+len(data)+16)
 	be.PutUint32(out, uint32(len(data)))
@@ -203,20 +218,28 @@ func Handshake(c net.Conn, client bool, key, name string, layout Message) (*Sess
 	return &Session{c, peer, tx, rx}, nil
 }
 
-// Join uses the R4 server's backwards-compatible MW01 stream upgrade.
+// Join uses the relay's MW01 stream upgrade.
 func Join(ctx context.Context, address, room string) (net.Conn, bool, error) {
 	return JoinFrom(ctx, address, room, nil)
 }
 
 // JoinFrom also lets a local load generator select its source address.
 func JoinFrom(ctx context.Context, address, room string, local *net.TCPAddr) (net.Conn, bool, error) {
+	c, err := dialRelay(ctx, address, room, local)
+	if err != nil {
+		return nil, false, err
+	}
+	return joinStream(ctx, c, room, false)
+}
+
+func dialRelay(ctx context.Context, address, room string, local *net.TCPAddr) (net.Conn, error) {
 	raw, err := hex.DecodeString(room)
 	if err != nil || len(raw) != 16 || hex.EncodeToString(raw) != room {
-		return nil, false, errors.New("expected 32 lowercase hex digits")
+		return nil, errors.New("expected 32 lowercase hex digits")
 	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	dial := &net.Dialer{Timeout: 5 * time.Second}
 	if local != nil {
@@ -230,13 +253,26 @@ func JoinFrom(ctx context.Context, address, room string, local *net.TCPAddr) (ne
 		c, err = d.DialContext(ctx, "tcp", address)
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
+	return c, nil
+}
+
+func joinStream(ctx context.Context, c net.Conn, room string, rpc bool) (net.Conn, bool, error) {
+	var err error
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	c.SetDeadline(time.Now().Add(65 * time.Second))
 	var role [1]byte
-	if _, err = io.WriteString(c, "MW01"+room); err == nil {
+	if rpc {
+		var result uint64
+		result, err = call(c, room, 1, 4)
+		if result == 4 {
+			role[0] = '0'
+		} else if result == 5 {
+			role[0] = '1'
+		}
+	} else if _, err = io.WriteString(c, "MW01"+room); err == nil {
 		_, err = io.ReadFull(c, role[:])
 	}
 	if err == nil && role[0] != '0' && role[0] != '1' {

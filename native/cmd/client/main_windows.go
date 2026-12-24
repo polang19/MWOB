@@ -1,7 +1,6 @@
 //go:build windows && amd64
 
-// Native Windows console for a paired workstation. Only events addressed
-// to our foreground control window can be forwarded. No global hook.
+// Input is forwarded only while a visible control window owns focus.
 package main
 
 import (
@@ -52,6 +51,9 @@ var live *stream
 var remote rect
 var controlling, receiving bool
 var lastCursor, lastRx time.Time
+var samples int
+var sumRTT time.Duration
+var probeStart time.Time
 var pendingMove link.Message
 var finished chan struct{}
 
@@ -86,8 +88,8 @@ func fields() {
 	child("BUTTON", "生成密钥", 4, 362, 174, 104, 32, 0)
 	latency = child("STATIC", "RTT --", 0, 485, 183, 155, 24, 0)
 	state = child("STATIC", "未启动 · 密钥和房间码不会保存", 0, 18, 219, 620, 28, 0)
-	child("STATIC", "控制区  |  移动鼠标映射到对端桌面，Esc 或切换窗口退出控制", 0, 18, 251, 620, 23, 0)
-	child("STATIC", "", 0, 16, 278, 624, 294, 0x10)
+	options()
+	fileControls()
 	user.NewProc("SetTimer").Call(root, 1, 10, 0)
 }
 
@@ -108,11 +110,17 @@ func flushMove() {
 	}
 }
 func reset(notify bool) {
-	if controlling {
+	was := controlling
+	controlling = false
+	if was {
 		user.NewProc("ReleaseCapture").Call()
 	}
+	endCross()
+	cool = time.Now().Add(350 * time.Millisecond)
+	armed = false
+	samples = 0
 	pendingMove = nil
-	if notify && controlling {
+	if notify && was {
 		send(link.Message{"t": "leave", "why": "local"})
 	}
 	if notify && receiving {
@@ -128,6 +136,9 @@ func reset(notify bool) {
 func run() {
 	if cancel != nil {
 		reset(true)
+		for i := range 4 {
+			user.NewProc("UnregisterHotKey").Call(root, uintptr(10+i))
+		}
 		cancel()
 		cancel = nil
 		if live != nil {
@@ -135,6 +146,11 @@ func run() {
 		}
 		live = nil
 		updates = nil
+		peers = [4]*stream{}
+		displays = [4]rect{}
+		pendingText = ""
+		filePeer = nil
+		lockSettings(false)
 		label(toggle, "启动")
 		label(state, "已停止")
 		label(latency, "RTT --")
@@ -153,34 +169,96 @@ func run() {
 		label(state, "请输入机器名称、地址和共同密钥")
 		return
 	}
-	cfg.layout = desktop().layout(cfg.name)
+	configs, e := settings(cfg)
+	if e != nil {
+		label(state, e.Error())
+		return
+	}
+	localScreens = screens()
+	seq = sequence()
+	for i := range configs {
+		configs[i].layout = desktop().layout(cfg.name)
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	cancel = stop
 	updates = make(chan update, 512)
 	finished = make(chan struct{})
-	go func(ch chan update, done chan struct{}) { defer close(done); serve(ctx, cfg, ch) }(updates, finished)
+	go runAll(ctx, configs, updates, finished)
+	for i := range 4 {
+		user.NewProc("RegisterHotKey").Call(root, uintptr(10+i), 0x4003, uintptr(0x70+i))
+	}
+	lockSettings(true)
 	label(toggle, "停止")
 }
 func handle(u update) {
 	if u.status != "" {
-		reset(false)
-		live = u.live
-		label(state, u.status)
-		label(latency, "RTT --")
-		if live != nil {
-			remote = bounds(u.msg)
-			lastRx = time.Now()
+		if peers[u.slot] != nil && peers[u.slot] == live {
+			reset(false)
+			live = nil
+			pendingText = ""
+		}
+		peers[u.slot] = u.live
+		if u.live != nil {
+			displays[u.slot] = bounds(u.msg)
+			if live == nil || (!controlling && !receiving && u.slot == side) {
+				choose(u.slot)
+			}
+			select {
+			case u.live.out <- link.Message{"t": "layout", "layout": desktop().layout(value(name))}:
+			default:
+				u.live.conn.Close()
+			}
+			if live == u.live {
+				lastRx = time.Now()
+			}
+			seq = sequence()
+		} else if live == nil {
+			anyPeer()
+		}
+		if !controlling && !receiving {
+			label(state, u.status)
+			showStatus()
+			if live == nil {
+				label(latency, "RTT --")
+			}
 		}
 		return
 	}
-	if u.live != live || live == nil {
+	if u.live == nil || peers[u.slot] != u.live {
 		return
 	}
 	m := u.msg
+	kind := m.Text("t")
+	if kind == "layout" {
+		layout, _ := m["layout"].(map[string]any)
+		u.live.fileCapable = layout["file_v1"] == true
+		displays[u.slot] = bounds(m)
+	}
+	if kind == "clip" && sharing && m.Text("k") == "text" && validText(m.Text("d")) {
+		pendingText = m.Text("d")
+		return
+	}
+	if u.live != live {
+		if kind != "enter" {
+			return
+		}
+		if receiving || controlling {
+			select {
+			case u.live.out <- link.Message{"t": "reclaim"}:
+			default:
+				u.live.conn.Close()
+			}
+			return
+		}
+		choose(u.slot)
+	}
 	lastRx = time.Now()
-	switch m.Text("t") {
+	switch kind {
 	case "layout":
-		remote = bounds(m)
+		if controlling && remote != displays[u.slot] {
+			reset(true)
+		}
+		remote = displays[u.slot]
 	case "enter":
 		if controlling {
 			send(link.Message{"t": "leave", "why": "busy"})
@@ -192,8 +270,20 @@ func handle(u update) {
 	case "leave", "reclaim":
 		reset(false)
 	case "pong":
+		if samples > 0 && m.Int("n") == -samples {
+			sumRTT += time.Since(probeStart)
+			if samples == 40 {
+				samples = 0
+				label(latency, fmt.Sprintf("平均 %.2f ms", float64(sumRTT.Microseconds())/40000))
+				return
+			}
+			samples++
+			probeStart = time.Now()
+			send(link.Message{"t": "ping", "n": -samples})
+			return
+		}
 		ms := time.Now().UnixMilli() - int64(m.Int("n"))
-		if ms >= 0 && ms < 8000 {
+		if samples == 0 && ms >= 0 && ms < 8000 && time.Since(probeStart) > 8*time.Second {
 			label(latency, fmt.Sprintf("RTT %d ms", ms))
 		}
 	default:
@@ -206,8 +296,13 @@ func tick() {
 	if cancel != nil && finished != nil {
 		select {
 		case <-finished:
+			// A failed bind exits all transport workers without a manual Stop.
+			for i := range 4 {
+				user.NewProc("UnregisterHotKey").Call(root, uintptr(10+i))
+			}
 			cancel()
 			cancel = nil
+			lockSettings(false)
 			label(toggle, "启动")
 		default:
 		}
@@ -221,6 +316,13 @@ func tick() {
 		}
 	}
 	flushMove()
+	edgeTick()
+	pollClipboard()
+	fileTick()
+	if samples > 0 && time.Since(probeStart) > 3*time.Second {
+		samples = 0
+		label(latency, "测量超时")
+	}
 	if (receiving || controlling) && time.Since(lastRx) > 4*time.Second {
 		reset(true)
 	}
@@ -232,13 +334,47 @@ func tick() {
 	}
 }
 func proc(h uintptr, id uint32, w, l uintptr) uintptr {
+	if panel != 0 && h == panel {
+		if id == 0x10 || id == 8 || id == 0x215 {
+			if crossed && controlling {
+				reset(true)
+			}
+			return 0
+		}
+		if id == 0x200 && crossed {
+			relativeMove()
+			return 0
+		}
+		if id == 0x20 && crossed {
+			user.NewProc("SetCursor").Call(0)
+			return 1
+		}
+	}
 	switch id {
+	case 0xff:
+		localMouse(l)
+	case 0x7e:
+		localScreens = screens()
+		if cancel != nil {
+			reset(true)
+			for _, p := range peers {
+				if p != nil {
+					select {
+					case p.out <- link.Message{"t": "layout", "layout": desktop().layout("")}:
+					default:
+						p.conn.Close()
+					}
+				}
+			}
+		}
 	case 0x111:
 		switch w & 65535 {
+		case 6, 7, 8, 9, 10:
+			fileCommand(w & 65535)
 		case 1:
 			run()
 		case 2:
-			if live == nil || remote.w == 0 || receiving || controlling {
+			if live == nil || !remote.area().Valid() || receiving || controlling {
 				label(state, "请先连接并确认对端已释放控制")
 				return 0
 			}
@@ -249,6 +385,14 @@ func proc(h uintptr, id uint32, w, l uintptr) uintptr {
 			label(state, "正在控制对端 · Esc 退出")
 		case 3:
 			reset(true)
+		case 5:
+			if live != nil && samples == 0 {
+				samples = 1
+				sumRTT = 0
+				probeStart = time.Now()
+				send(link.Message{"t": "ping", "n": -1})
+				label(latency, "测量中…")
+			}
 		case 4:
 			if cancel == nil {
 				generate()
@@ -257,12 +401,15 @@ func proc(h uintptr, id uint32, w, l uintptr) uintptr {
 		return 0
 	case 0x312:
 		reset(true)
+		if w >= 10 && w < 14 && cancel != nil {
+			cross(int(w-10), cursor())
+		}
 		return 0
 	case 0x113, 0x8001:
 		tick()
 		return 0
 	case 0x8:
-		if controlling {
+		if controlling && !crossed {
 			reset(true)
 		}
 	case 0x10:
@@ -275,13 +422,13 @@ func proc(h uintptr, id uint32, w, l uintptr) uintptr {
 		user.NewProc("PostQuitMessage").Call(0)
 		return 0
 	}
-	if controlling {
+	if controlling && ((crossed && h == panel) || (!crossed && h == root)) {
 		x, y := int(int16(l)), int(int16(l>>16))
-		inside := x >= 16 && x < 640 && y >= 278 && y < 572
+		inside := crossed || (x >= 16 && x < 640 && y >= 352 && y < 492)
 		switch id {
 		case 0x200:
 			if inside {
-				pendingMove = link.Message{"t": "move", "x": remote.x + (x-16)*(remote.w-1)/623, "y": remote.y + (y-278)*(remote.h-1)/293}
+				pendingMove = link.Message{"t": "move", "x": remote.x + (x-16)*(remote.w-1)/623, "y": remote.y + (y-352)*(remote.h-1)/139}
 				wake()
 			}
 			return 0
@@ -292,7 +439,7 @@ func proc(h uintptr, id uint32, w, l uintptr) uintptr {
 				b := []string{"left", "right", "middle"}[(id-0x201)/3]
 				if down {
 					user.NewProc("SetCapture").Call(h)
-				} else {
+				} else if !crossed {
 					user.NewProc("ReleaseCapture").Call()
 				}
 				send(link.Message{"t": "button", "b": b, "down": down})
@@ -302,13 +449,13 @@ func proc(h uintptr, id uint32, w, l uintptr) uintptr {
 			flushMove()
 			send(link.Message{"t": "wheel", "d": int16(w >> 16), "h": id == 0x20e})
 			return 0
-		case 0x100, 0x101:
-			if w == 27 {
+		case 0x100, 0x101, 0x104, 0x105:
+			if w == 27 || (w == 0x73 && id == 0x104) {
 				reset(true)
 				return 0
 			}
 			flushMove()
-			send(link.Message{"t": "key", "vk": w, "scan": (l >> 16) & 255, "down": id == 0x100, "ext": l&(1<<24) != 0})
+			send(link.Message{"t": "key", "vk": w, "scan": (l >> 16) & 255, "down": id == 0x100 || id == 0x104, "ext": l&(1<<24) != 0})
 			return 0
 		}
 	}
@@ -324,13 +471,14 @@ func main() {
 	cls.Size = uint32(unsafe.Sizeof(cls))
 	cls.Cursor, _, _ = user.NewProc("LoadCursorW").Call(0, 32512)
 	user.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&cls)))
-	root, _, _ = user.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(cls.Name)), uintptr(unsafe.Pointer(str("MWOB · Native R7"))), 0x00ca0000, 0x80000000, 0x80000000, 680, 640, 0, 0, instance, 0)
+	root, _, _ = user.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(cls.Name)), uintptr(unsafe.Pointer(str("MWOB · Native"))), 0x00ca0000, 0x80000000, 0x80000000, 680, 685, 0, 0, instance, 0)
 	if root == 0 {
 		panic("window creation failed")
 	}
 	fields()
+	initPanel(cls.Name)
 	if len(os.Args) == 2 && os.Args[1] == "--self-test" {
-		if value(address) != ":45870" || secret == 0 || control == 0 || room == 0 || state == 0 || latency == 0 {
+		if value(address) != ":45870" || secret == 0 || control == 0 || room == 0 || state == 0 || latency == 0 || panel == 0 || edgeBox == 0 || sideBox == 0 || speedBox == 0 || fileLabel == 0 || fileAction == 0 {
 			os.Exit(2)
 		}
 		label(state, "自检通过")
@@ -340,11 +488,13 @@ func main() {
 		user.NewProc("DestroyWindow").Call(root)
 		return
 	}
+	watchMouse()
+	user.NewProc("RegisterHotKey").Call(root, 2, 0x4003, 0x7b)
 	ok, _, _ := user.NewProc("RegisterHotKey").Call(root, 1, 0x4003, 0x77)
 	if ok == 0 {
 		label(state, "Ctrl+Alt+F8 已被占用，请用收回控制按钮")
 	} else {
-		label(state, "Ctrl+Alt+F8 收回控制 · 只在窗口内发送输入")
+		label(state, "Ctrl+Alt+F12 或 F8 收回控制 · 只在控制窗口内发送输入")
 	}
 	user.NewProc("ShowWindow").Call(root, 5)
 	var msg winMsg

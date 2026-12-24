@@ -1,7 +1,6 @@
 # Local builds and packaged applications
 /build/
-/dist/*
-!/dist/双机快速开始.txt
+/dist/
 *.exe
 *.old
 *.zip
@@ -9,13 +8,15 @@
 /_out*.txt
 
 # Developer environment
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.venv/
+/native/client
+/native/status
+/native/stats
+/native/bench
+*.test
 .vscode/
 .idea/
 *.log
+*.jsonl
 /docs/gui.png
 
 # Private settings

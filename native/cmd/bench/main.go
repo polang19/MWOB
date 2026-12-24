@@ -40,14 +40,12 @@ func relayRSS() int {
 
 func launch(path, file string) (string, func(), error) {
 	cmd := exec.Command(path, "0", "4")
-	cmd.Env = append(os.Environ(), "MWOB_ROOMS_FILE="+file, "MWOB_REDIS_PORT=", "MWOB_KAFKA=")
-	env := cmd.Env[:0]
-	for _, v := range cmd.Env {
-		if !strings.HasPrefix(v, "MWOB_REDIS_PORT=") {
-			env = append(env, v)
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "MWOB_") {
+			cmd.Env = append(cmd.Env, v)
 		}
 	}
-	cmd.Env = env
+	cmd.Env = append(cmd.Env, "MWOB_ROOMS_FILE="+file)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -71,7 +69,7 @@ func launch(path, file string) (string, func(), error) {
 	return strings.TrimPrefix(scanner.Text(), "listening "), stop, nil
 }
 
-func connect(addr, room string, index int) (pair, error) {
+func connect(addr, other, room string, index int) (pair, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	type end struct {
@@ -84,7 +82,11 @@ func connect(addr, room string, index int) (pair, error) {
 		go func() {
 			// Distribute ephemeral ports across loopback only. No system tuning.
 			local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, byte(2+(index*2+i)%16))}
-			c, r, e := link.JoinFrom(ctx, addr, room, local)
+			target := addr
+			if i == 1 {
+				target = other
+			}
+			c, r, e := link.JoinFrom(ctx, target, room, local)
 			if e != nil {
 				cancel()
 			}
@@ -123,6 +125,7 @@ func trip(p pair, i, j int) error {
 }
 
 func run() error {
+	cluster := flag.String("cluster", "", "directory with local gateway, relay and Kafka fixture")
 	bin := flag.String("relay", "./mwob-relay", "local C++ relay executable")
 	n := flag.Int("rooms", 512, "concurrent room count")
 	count := flag.Int("rounds", 64, "round trips per room")
@@ -150,11 +153,22 @@ func run() error {
 	if err = file.Close(); err != nil {
 		return err
 	}
-	addr, stop, err := launch(*bin, file.Name())
-	if err != nil {
-		return err
+	var addr, other string
+	if *cluster != "" {
+		l := &lab{}
+		defer l.stop()
+		if err = l.start(*cluster, file.Name()); err != nil {
+			return err
+		}
+		addr, other = l.gates[0], l.gates[1]
+	} else {
+		a, stop, e := launch(*bin, file.Name())
+		if e != nil {
+			return e
+		}
+		defer stop()
+		addr, other = a, a
 	}
-	defer stop()
 	pairs := make([]pair, *n)
 	defer func() {
 		for _, p := range pairs {
@@ -174,7 +188,7 @@ func run() error {
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			p, e := connect(addr, rooms[i], i)
+			p, e := connect(addr, other, rooms[i], i)
 			if e != nil {
 				if bad.Add(1) == 1 {
 					fmt.Fprintln(os.Stderr, e)
@@ -245,7 +259,7 @@ func run() error {
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 	pct := func(p int) float64 { return float64(samples[(len(samples)*p+99)/100-1]) / 1e6 }
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"active": *active, "relay_ready_kib": rssReady, "relay_end_kib": rssDone, "rooms": *n, "clients": 2 * *n, "setup_ms": setup.Milliseconds(), "seconds": elapsed.Seconds(), "trips": len(samples), "trips_s": int(float64(len(samples)) / elapsed.Seconds()), "rtt_ms": []float64{pct(50), pct(95), pct(99)}, "errors": 0})
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"cluster": *cluster != "", "active": *active, "relay_ready_kib": rssReady, "relay_end_kib": rssDone, "rooms": *n, "clients": 2 * *n, "setup_ms": setup.Milliseconds(), "seconds": elapsed.Seconds(), "trips": len(samples), "trips_s": int(float64(len(samples)) / elapsed.Seconds()), "rtt_ms": []float64{pct(50), pct(95), pct(99)}, "errors": 0})
 }
 func main() {
 	if e := run(); e != nil {

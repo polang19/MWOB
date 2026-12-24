@@ -3,6 +3,7 @@
 package main
 
 import (
+	"mwob.native/desk"
 	"mwob.native/link"
 	"syscall"
 	"unsafe"
@@ -20,7 +21,11 @@ func metric(i int) int {
 }
 func desktop() rect { return rect{metric(76), metric(77), metric(78), metric(79)} }
 func (r rect) layout(name string) link.Message {
-	return link.Message{"id": name, "name": name, "monitors": []any{link.Message{"x": r.x, "y": r.y, "w": r.w, "h": r.h, "primary": true}}}
+	var monitors []any
+	for i, m := range screens() {
+		monitors = append(monitors, link.Message{"x": m.X, "y": m.Y, "w": m.W, "h": m.H, "primary": i == 0})
+	}
+	return link.Message{"id": name, "name": name, "monitors": monitors, "file_v1": true}
 }
 func bounds(m link.Message) rect {
 	layout, _ := m["layout"].(map[string]any)
@@ -92,7 +97,8 @@ func apply(m link.Message) {
 	case "enter", "move":
 		r := desktop()
 		x, y := max(r.x, min(r.x+r.w-1, m.Int("x"))), max(r.y, min(r.y+r.h-1, m.Int("y")))
-		user.NewProc("SetCursorPos").Call(uintptr(x), uintptr(y))
+		pos := desk.Nearest(desk.Point{X: x, Y: y}, localScreens)
+		setCursor(pos)
 	case "button":
 		b := m.Text("b")
 		flags := buttons[b]
