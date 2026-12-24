@@ -26,7 +26,7 @@ $p = Start-Process .\mwob.exe -ArgumentList '--self-test' -Wait -PassThru -Windo
 $p.ExitCode
 ```
 
-隐藏窗口自检成功退出码为 0。它创建窗口并检查控件，不建立远程会话。真实双机验证见 [验收清单](NATIVE.md)。
+隐藏窗口自检成功退出码为 0。它创建窗口并检查控件，不建立远程会话。真实双机验证见 [验收清单](TESTING.md#windows-双机验收)。
 
 ## Linux / WSL
 
@@ -48,22 +48,7 @@ make cluster-test
 | `make cluster` | 服务端扩展和模拟代理位于 `build/cluster-release/` |
 | `make cluster-test` | 启用扩展并运行基础和集群验证 |
 
-检查竞态可在 Linux 安装 C 编译器后运行以下命令。未提供服务端路径时，Go 会跳过相应的集成测试。
-
-```sh
-export MWOB_CLUSTER_BIN="$PWD/build/cluster-release"
-export MWOB_RELAY_BIN="$PWD/build/release/mwob-relay"
-(cd native && go test -race -count=1 ./...)
-```
-
-## 压测
-
-```sh
-build/release/mwob-bench -relay build/release/mwob-relay -rooms 512 -rounds 64
-build/release/mwob-bench -cluster build/cluster-release -rooms 128 -rounds 32
-```
-
-单中继使用临时房间文件和独立回环进程。集群模式启动临时 Redis、两个中继、两个网关和模拟 Kafka 代理。保持短测，模拟代理运行约 45 秒。集群模式的单中继 RSS 字段为 -1。每个房间两条连接，测量 JSON 里的 `rtt_ms` 按 P50、P95、P99 排列。更多条件见 [压测报告](benchmark/README.md)。
+更多验证步骤见 [自动化回归与双机验收](TESTING.md) 和 [压测复现](benchmark/README.md)。
 
 ## 修改协议
 
