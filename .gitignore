@@ -1,0 +1,29 @@
+# Local builds and packaged applications
+/build/
+/dist/*
+!/dist/双机快速开始.txt
+*.exe
+*.old
+*.zip
+*.tar.gz
+/_out*.txt
+
+# Developer environment
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.vscode/
+.idea/
+*.log
+/docs/gui.png
+
+# Private settings
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+gui.json
+local.json
+rooms.txt

@@ -1,0 +1,6 @@
+{"active":50,"clients":100000,"errors":0,"relay_end_kib":35968,"relay_ready_kib":35968,"rooms":50000,"rtt_ms":[0.294623,0.7841,1.513561],"seconds":2.191115464,"setup_ms":2686,"trips":300000,"trips_s":136916}
+{"active":250,"clients":100000,"errors":0,"relay_end_kib":35968,"relay_ready_kib":35968,"rooms":50000,"rtt_ms":[1.515824,3.87496,8.887487],"seconds":2.303436543,"setup_ms":2585,"trips":300000,"trips_s":130240}
+{"active":500,"clients":100000,"errors":0,"relay_end_kib":35964,"relay_ready_kib":35964,"rooms":50000,"rtt_ms":[3.804577,6.653213,8.712784],"seconds":2.362933331,"setup_ms":2625,"trips":300000,"trips_s":126960}
+{"active":1000,"clients":100000,"errors":0,"relay_end_kib":35960,"relay_ready_kib":35960,"rooms":50000,"rtt_ms":[9.228304,12.51661,15.655697],"seconds":2.822319699,"setup_ms":2683,"trips":300000,"trips_s":106295}
+{"active":2500,"clients":100000,"errors":0,"relay_end_kib":35968,"relay_ready_kib":35968,"rooms":50000,"rtt_ms":[24.064574,29.346738,34.229829],"seconds":2.924177825,"setup_ms":2444,"trips":300000,"trips_s":102592}
+{"active":5000,"clients":100000,"errors":0,"relay_end_kib":35968,"relay_ready_kib":35968,"rooms":50000,"rtt_ms":[48.974442,54.124547,57.248234],"seconds":2.933812214,"setup_ms":2379,"trips":300000,"trips_s":102256}

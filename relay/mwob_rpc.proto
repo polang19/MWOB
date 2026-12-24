@@ -1,0 +1,33 @@
+syntax = "proto3";
+package mwob.rpc;
+option optimize_for = LITE_RUNTIME;
+
+// A successful Join upgrades the stream to the existing MWOB link protocol.
+message Request {
+  uint64 id = 1;
+  bytes room = 2;
+  oneof method {
+    Status status = 3;
+    Join join = 4;
+    Ping ping = 5;
+  }
+}
+message Status {}
+message Join {}
+message Ping {}
+message Response {
+  uint64 id = 1;
+  enum Result {
+    UNSPECIFIED = 0;
+    IDLE = 1;
+    WAITING = 2;
+    PAIRED = 3;
+    RESPONDER = 4;
+    INITIATOR = 5;
+    PONG = 6;
+    DENIED = 7;
+    BUSY = 8;
+    UNKNOWN_METHOD = 9;
+  }
+  Result result = 2;
+}
